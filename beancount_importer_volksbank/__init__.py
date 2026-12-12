@@ -301,7 +301,7 @@ def parse_csv_file_v3(filename: str):
     header = True
     linenumber = -1
 
-    with open(filename, encoding = 'iso-8859-1') as f:
+    with open(filename, encoding = 'utf-8') as f:
         for line in f:
             linenumber += 1
             #skip header
