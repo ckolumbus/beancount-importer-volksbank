@@ -5,7 +5,7 @@
 #
 
 from __future__ import annotations
-
+import sys
 import datetime
 from typing import override
 
@@ -19,7 +19,8 @@ _UNKNOWN_FILE_FORMAT_ERROR = "Unknown file format. Did you call `identify` befor
 class VolksbankImporter(Importer):
     '''An importer for CSV export from a Volksbank online banking.'''
 
-    def __init__(self, importing_account: str, default_adjacent_account: str | None = "Unknown:account", target_journal: str | None = None, currency: str = 'EUR', flag: str | None = '!'):
+    def __init__(self, importing_account: str, default_adjacent_account: str | None = "Unknown:account", target_journal: str | None = None, currency: str = 'EUR', flag: str | None = '!',
+                        external_guess: Callable[[str, str, float], list[Posting] ] | None = None):
         '''
         Parameters
         ----------
@@ -36,6 +37,7 @@ class VolksbankImporter(Importer):
         self.flag = flag
         self.initialize_guessing()
         self.file_format_version: int | None = None
+        self.external_guess = external_guess
 
     def initialize_guessing(self):
         '''Create a dictionary of the previous transactions in 'target_journal', which can be used to guess the right postings for the new transactions.'''
@@ -47,15 +49,23 @@ class VolksbankImporter(Importer):
             for entry in entries:
                 if self._account not in [p.account for p in entry.postings]:
                     continue
-                if entry.payee is None:
-                    continue
-                if len(entry.payee) == 0:
-                    continue
-                if entry.payee not in self.posting_dict:
-                    self.posting_dict[entry.payee] = []
-                self.posting_dict[entry.payee].append(entry.postings)
 
-    def guess_postings(self, payee: str, total_transaction_value: float):
+                if entry.payee is not None:
+                    if len(entry.payee) != 0:
+                        # add index consisting of payee only
+                        if entry.payee not in self.posting_dict:
+                            self.posting_dict[entry.payee] = []
+                        self.posting_dict[entry.payee].append(entry.postings)
+
+                        # add more specific index consisting of payee plus narration, if narration is not None or Empty
+                        if entry.narration is not None:
+                            if len(entry.narration) != 0:
+                                id = entry.payee+entry.narration
+                                if id not in self.posting_dict:
+                                    self.posting_dict[id] = []
+                                self.posting_dict[id].append(entry.postings)
+
+    def guess_postings(self, payee: str, narration: str, total_transaction_value: float):
         '''Guess postings based on the previous transactions with the same payee.
         The guess is simply the most recent transaction with the same payee. If the transaction consists of multiple postings, the total_transaction_value is distributed to the postings in the same ratios as in the previous posting.
         If there is no previous transaction with the same payee, the target account is the default_adjacent_account.
@@ -63,11 +73,23 @@ class VolksbankImporter(Importer):
         Parameters
         ----------
         payee:                      string
+        narration:                  string
         total_transaction_value:    float
         '''
         new_postings = []
-        if payee in self.posting_dict:
+        previous_postings = None
+
+        if previous_postings is None and self.external_guess is not None:
+            previous_postings = self.external_guess(payee, narration, total_transaction_value)
+
+        id =  payee+narration
+        if previous_postings is None and id in self.posting_dict:
+            previous_postings = self.posting_dict[id][-1]
+
+        if previous_postings is None and payee in self.posting_dict:
             previous_postings = self.posting_dict[payee][-1]
+
+        if previous_postings is not None:
             accounts = []
             units = []
             for prev_posting in previous_postings:
@@ -128,19 +150,19 @@ class VolksbankImporter(Importer):
     def extract(self, filename: str, _: data.Entries):
         #parse csv file
         if self.file_format_version == 1:
-            buchungstag, auftraggeber_empfaenger, _buchungstext, verwendungszweck, betrag, _kontostand, indices, endsaldo = parse_csv_file_v1(filename)
+            buchungstag, auftraggeber_empfaenger, _buchungstext, verwendungszweck, betrag, _kontostand, indices, endsaldo, kategorien = parse_csv_file_v1(filename)
         elif self.file_format_version == 2:
-            buchungstag, auftraggeber_empfaenger, _buchungstext, verwendungszweck, betrag, _kontostand, indices, endsaldo = parse_csv_file_v2(filename)
+            buchungstag, auftraggeber_empfaenger, _buchungstext, verwendungszweck, betrag, _kontostand, indices, endsaldo, kategorien = parse_csv_file_v2(filename)
         elif self.file_format_version in {3, 4, 5}:
-            buchungstag, auftraggeber_empfaenger, _buchungstext, verwendungszweck, betrag, _kontostand, indices, endsaldo = parse_csv_file_v3(filename)
+            buchungstag, auftraggeber_empfaenger, _buchungstext, verwendungszweck, betrag, _kontostand, indices, endsaldo, kategorien = parse_csv_file_v3(filename)
         else:
             raise OSError(_UNKNOWN_FILE_FORMAT_ERROR)
         #create transactions
         entries: data.Entries = []
         for i in range(len(buchungstag)).__reversed__():
-            postings = self.guess_postings(auftraggeber_empfaenger[i], float(betrag[i]) )
+            postings = self.guess_postings(auftraggeber_empfaenger[i], verwendungszweck[i], float(betrag[i]) )
             meta = data.new_metadata(filename, indices[i])
-            txn = data.Transaction(meta, buchungstag[i], self.flag, auftraggeber_empfaenger[i], verwendungszweck[i], data.EMPTY_SET, data.EMPTY_SET, postings)
+            txn = data.Transaction(meta, buchungstag[i], self.flag, auftraggeber_empfaenger[i], verwendungszweck[i], kategorien[i], data.EMPTY_SET, postings)
             entries.append(txn)
         #create balance
         meta = data.new_metadata(filename, endsaldo[2])
@@ -194,6 +216,7 @@ def parse_csv_file_v1(filename: str):
     betrag = []
     kontostand: list[str | None] = []
     endsaldo = None
+    kategorien = []
 
     linenumbers = []
     header = True
@@ -230,9 +253,11 @@ def parse_csv_file_v1(filename: str):
                     betrag.append(convert_value(values[11], collector[-3:]))
                     kontostand.append(None)
                     linenumbers.append(linenumber)
+                    # no category parser for v1
+                    kategorien.append(data.EMPTY_SET)
                 collector = ""
 
-    return buchungstag, auftraggeber_empfaenger, buchungstext, verwendungszweck, betrag, kontostand, linenumbers, endsaldo
+    return buchungstag, auftraggeber_empfaenger, buchungstext, verwendungszweck, betrag, kontostand, linenumbers, endsaldo, kategorien
 
 def parse_csv_file_v2(filename: str):
     '''Parse CSV file with the new file format they started to use at the beginning of 2022.
@@ -248,6 +273,7 @@ def parse_csv_file_v2(filename: str):
     betrag = []
     kontostand: list[str | None] = []
     endsaldo = None
+    kategorien = []
 
     linenumbers = []
     header = True
@@ -279,8 +305,10 @@ def parse_csv_file_v2(filename: str):
                 betrag.append(convert_value(values[12], values[13]))
                 kontostand.append(None)
                 linenumbers.append(linenumber)
+                # no category parser for v2
+                kategorien.append(data.EMPTY_SET)
 
-    return buchungstag, auftraggeber_empfaenger, buchungstext, verwendungszweck, betrag, kontostand, linenumbers, endsaldo
+    return buchungstag, auftraggeber_empfaenger, buchungstext, verwendungszweck, betrag, kontostand, linenumbers, endsaldo, kategorien
 
 def parse_csv_file_v3(filename: str):
     '''Parse CSV file with the new file format they started to use at the beginning of 2022.
@@ -296,6 +324,7 @@ def parse_csv_file_v3(filename: str):
     betrag = []
     kontostand = []
     endsaldo = None
+    kategorien = []
 
     linenumbers = []
     header = True
@@ -321,7 +350,17 @@ def parse_csv_file_v3(filename: str):
             betrag.append(convert_value2(values[11]))
             kontostand.append(convert_value2(values[13]))
             linenumbers.append(linenumber)
+            t = values[15].translate ({ord(c): "_" for c in "!@#$%^&*()[]{};:,./<>?\\|`~-=_+"})
+            t = t.replace("Ä","Ae")
+            t = t.replace("ö","Oe")
+            t = t.replace("Ü","Ue")
+            t = t.replace("ä","ae")
+            t = t.replace("ö","oe")
+            t = t.replace("ü","ue")
+            t = t.replace(" ","-")
+            kategorien.append(frozenset([t]))
+
 
     endsaldo = (buchungstag[0], kontostand[0], linenumbers[0])
 
-    return buchungstag, auftraggeber_empfaenger, buchungstext, verwendungszweck, betrag, kontostand, linenumbers, endsaldo
+    return buchungstag, auftraggeber_empfaenger, buchungstext, verwendungszweck, betrag, kontostand, linenumbers, endsaldo, kategorien
