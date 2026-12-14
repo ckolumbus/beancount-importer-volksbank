@@ -344,7 +344,15 @@ def parse_csv_file_v3(filename: str):
                 continue
 
             buchungstag.append(convert_date(values[4]))
-            auftraggeber_empfaenger.append(values[6])
+            p = values[6].strip()
+            if (len(p) == 0):
+                # assume mastercard account with payee first 27 character in verwendungszweck
+                if (p.startswith("Abrechnung")):
+                    p = "Abrechnung"
+                else:
+                    p =  values[10][:27].strip()
+
+            auftraggeber_empfaenger.append(p)
             buchungstext.append('')
             verwendungszweck.append(values[10])
             betrag.append(convert_value2(values[11]))
